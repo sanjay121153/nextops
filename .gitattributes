@@ -1,0 +1,11 @@
+# WHY THIS FILE EXISTS (important on Windows):
+# Git on Windows can convert line endings to CRLF. Linux build agents and Linux VMs then fail with
+# errors like "bash\r: No such file or directory". These rules force LF for every file that Linux reads.
+*.sh        text eol=lf
+*.yml       text eol=lf
+*.yaml      text eol=lf
+*.tf        text eol=lf
+*.tfvars    text eol=lf
+*.hcl       text eol=lf
+*.tftpl     text eol=lf
+*.ps1       text eol=crlf

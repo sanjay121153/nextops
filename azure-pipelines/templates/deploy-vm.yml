@@ -1,0 +1,36 @@
+# =====================================================================================
+# TEMPLATE: deploy-vm.yml
+# PURPOSE : one deployment JOB that installs the nextops jar on every VM registered in an Azure DevOps
+#           Environment (dev, qa or prod).
+# HOW     : a small Azure DevOps agent runs ON each VM (you register it once from the Environment page).
+#           The agent pulls the job, so the VM needs no inbound access from Azure DevOps.
+# GATES   : approvals and checks configured on the Environment run BEFORE the steps start.
+# =====================================================================================
+parameters:
+  - name: environment      # dev | qa | prod  (must be the exact name of the Azure DevOps Environment)
+    type: string
+  - name: rolling          # true = update one VM at a time (use for prod when it has 2 or more VMs)
+    type: boolean
+    default: false
+
+jobs:
+  - deployment: deploy_${{ parameters.environment }}
+    displayName: Deploy nextops to ${{ parameters.environment }}
+    environment:
+      name: ${{ parameters.environment }}
+      resourceType: VirtualMachine           # target the VMs registered in the Environment
+      tags: web                              # only VMs that carry the tag "web"
+    strategy:
+      # Prod: rolling, one VM at a time, so one VM always keeps serving users
+      ${{ if eq(parameters.rolling, true) }}:
+        rolling:
+          maxParallel: 1
+          deploy:
+            steps:
+              - template: deploy-steps.yml
+      # Dev and QA: runOnce, all VMs in one go
+      ${{ else }}:
+        runOnce:
+          deploy:
+            steps:
+              - template: deploy-steps.yml

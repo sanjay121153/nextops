@@ -1,0 +1,114 @@
+# =====================================================================================
+# TEMPLATE: infra-env-stages.yml
+# PURPOSE : the Plan -> Approval -> Apply sequence for ONE environment. infra-cd.yml includes this
+#           template three times (dev, qa, prod) so the logic is written once.
+# STAGES  : Plan_<env>  : terraform init + plan, publishes the plan for review
+#           Apply_<env> : waits for approval on the Environment infra-<env>, then applies the saved plan
+# =====================================================================================
+parameters:
+  - name: environment        # dev | qa | prod
+    type: string
+  - name: action             # apply | plan | destroy
+    type: string
+  - name: runCondition       # text of a condition expression that decides whether this environment runs
+    type: string
+  - name: terraformVersion
+    type: string
+
+stages:
+  # ------------------------------------------------------------------ STAGE: PLAN
+  # Shows WHAT WOULD CHANGE without changing anything.
+  - stage: Plan_${{ parameters.environment }}
+    displayName: Plan ${{ parameters.environment }}
+    dependsOn: Quality                       # static checks must pass first
+    condition: and(succeeded(), ${{ parameters.runCondition }})
+    variables:
+      ENVIRONMENT: ${{ parameters.environment }}   # read by scripts/tf.sh (picks backend and tfvars files)
+      ACTION: ${{ parameters.action }}             # plan | apply | destroy
+    jobs:
+      - job: plan
+        displayName: terraform plan
+        steps:
+          # JOB STEP: get the repository files onto the agent
+          - checkout: self
+          # JOB STEP: install Terraform
+          - template: terraform-install.yml
+            parameters:
+              version: ${{ parameters.terraformVersion }}
+          # JOB STEP: connect to the remote state in Azure Storage. The AzureCLI task logs in with the
+          # service connection of this environment and exposes the login values to the script.
+          - task: AzureCLI@2
+            displayName: terraform init (remote state)
+            inputs:
+              azureSubscription: sc-azure-${{ parameters.environment }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: bash "$(Build.SourcesDirectory)/scripts/tf.sh" init
+              addSpnToEnvironment: true
+          # JOB STEP: create the plan file. The SSH public key is passed as a Terraform variable.
+          - task: AzureCLI@2
+            displayName: terraform plan
+            env:
+              TF_VAR_ssh_public_key: $(SSH_PUBLIC_KEY)
+            inputs:
+              azureSubscription: sc-azure-${{ parameters.environment }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: bash "$(Build.SourcesDirectory)/scripts/tf.sh" plan
+              addSpnToEnvironment: true
+          # JOB STEP: copy the plan files to a folder and show the readable plan on the build summary page
+          - bash: |
+              mkdir -p "$(Build.ArtifactStagingDirectory)/tfplan"
+              cp infra/tfplan infra/tfplan.txt "$(Build.ArtifactStagingDirectory)/tfplan/"
+              echo "##vso[task.addattachment type=Distributedtask.Core.Summary;name=Terraform plan ${{ parameters.environment }};]$PWD/infra/tfplan.txt"
+            displayName: Collect plan files
+          # JOB STEP: store the plan so the Apply stage uses the very same file
+          - publish: $(Build.ArtifactStagingDirectory)/tfplan
+            artifact: tfplan-${{ parameters.environment }}
+            displayName: Publish plan (read tfplan.txt before approving)
+
+  # ------------------------------------------------------------------ STAGE: APPLY
+  # Creates or changes the real infrastructure, after a human approves.
+  - stage: Apply_${{ parameters.environment }}
+    displayName: ${{ parameters.action }} ${{ parameters.environment }}
+    dependsOn: Plan_${{ parameters.environment }}
+    # skipped when the run was started with action = plan (review only)
+    condition: and(succeeded(), ne('${{ parameters.action }}', 'plan'))
+    variables:
+      ENVIRONMENT: ${{ parameters.environment }}
+    jobs:
+      # A "deployment" job targets an Azure DevOps Environment, so approvals and checks configured on
+      # Environment infra-<env> are enforced BEFORE any step below runs.
+      - deployment: apply
+        displayName: terraform apply (${{ parameters.environment }})
+        environment: infra-${{ parameters.environment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                # JOB STEP: deployment jobs do not check out code automatically
+                - checkout: self
+                - template: terraform-install.yml
+                  parameters:
+                    version: ${{ parameters.terraformVersion }}
+                # JOB STEP: the plan artifact is downloaded automatically; put the file next to the code
+                - bash: cp "$(Pipeline.Workspace)/tfplan-${{ parameters.environment }}/tfplan" infra/tfplan
+                  displayName: Place the approved plan next to the code
+                # JOB STEP: re-initialise (new agent, new machine)
+                - task: AzureCLI@2
+                  displayName: terraform init
+                  inputs:
+                    azureSubscription: sc-azure-${{ parameters.environment }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: bash "$(Build.SourcesDirectory)/scripts/tf.sh" init
+                    addSpnToEnvironment: true
+                # JOB STEP: apply exactly the approved plan
+                - task: AzureCLI@2
+                  displayName: terraform apply (the saved, approved plan)
+                  inputs:
+                    azureSubscription: sc-azure-${{ parameters.environment }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: bash "$(Build.SourcesDirectory)/scripts/tf.sh" apply
+                    addSpnToEnvironment: true

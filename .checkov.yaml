@@ -1,0 +1,14 @@
+# Checkov configuration: scans the Terraform code for security and compliance problems (open ports, missing encryption, ...).
+
+# Checkov: security and compliance scan for Terraform.
+directory:
+  - infra
+framework:
+  - terraform
+quiet: true
+# Start in report-only mode while you learn the findings.
+# Change to false (or remove) to make failed checks break the pipeline.
+soft-fail: true
+# Document every exception here with a reason, for example:
+# skip-check:
+#   - CKV_AZURE_50   # extensions on VM allowed for the Azure DevOps agent

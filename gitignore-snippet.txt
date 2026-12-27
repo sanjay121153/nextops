@@ -1,0 +1,12 @@
+# Append these lines to the .gitignore that already exists in your nextops repository
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+tfplan
+tfplan.txt
+crash.log
+# Reports produced by the pipeline scripts
+infracost-*.json
+reports/
+tflint-junit.xml

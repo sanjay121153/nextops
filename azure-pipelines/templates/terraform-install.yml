@@ -1,0 +1,21 @@
+# =====================================================================================
+# TEMPLATE: terraform-install.yml
+# PURPOSE : installs a specific Terraform version on the build agent.
+# WHY     : Microsoft-hosted agents may not have the Terraform version you want; pinning the version
+#           makes every run (and every environment) behave the same.
+# USED BY : tf-quality-steps.yml and infra-env-stages.yml
+# =====================================================================================
+parameters:
+  - name: version          # Terraform version to install, for example 1.9.8
+    type: string
+
+steps:
+  # STEP: download the zip from HashiCorp, unzip it and put the binary on the PATH
+  - bash: |
+      set -euo pipefail
+      cd /tmp
+      curl -sSfLO "https://releases.hashicorp.com/terraform/${{ parameters.version }}/terraform_${{ parameters.version }}_linux_amd64.zip"
+      unzip -qo "terraform_${{ parameters.version }}_linux_amd64.zip"
+      sudo install -m 0755 terraform /usr/local/bin/terraform
+      terraform version
+    displayName: Install Terraform ${{ parameters.version }}

@@ -1,0 +1,52 @@
+#cloud-config
+# -------------------------------------------------------------------------------------------
+# CUSTOM DATA for each VM. Terraform renders this file (templatefile) and Azure passes it to
+# cloud-init, which runs ONCE on first boot. It prepares the VM so the pipeline only has to copy a jar.
+# -------------------------------------------------------------------------------------------
+package_update: true
+
+# Java runtime for the nextops application
+packages:
+  - openjdk-17-jre-headless
+  - curl
+
+write_files:
+  # Environment values read by the application (EnvironmentFile in the systemd unit below).
+  # The deployment script also reads SERVER_PORT and HEALTH_PATH from here for the smoke test.
+  - path: /etc/nextops.env
+    permissions: "0644"
+    content: |
+      APP_ENV=${environment}
+      SERVER_PORT=${app_port}
+      HEALTH_PATH=${health_path}
+      SPRING_PROFILES_ACTIVE=${environment}
+      VM_NAME=${vm_name}
+
+  # systemd service: starts the jar at boot and restarts it if it crashes
+  - path: /etc/systemd/system/nextops.service
+    permissions: "0644"
+    content: |
+      [Unit]
+      Description=nextops application (${environment})
+      After=network.target
+
+      [Service]
+      User=${admin_username}
+      EnvironmentFile=/etc/nextops.env
+      WorkingDirectory=/opt/nextops
+      ExecStart=/usr/bin/java -jar /opt/nextops/app.jar
+      SuccessExitStatus=143
+      Restart=on-failure
+      RestartSec=5
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  # Folder that receives the jar from the pipeline
+  - mkdir -p /opt/nextops
+  - chown -R ${admin_username}:${admin_username} /opt/nextops
+  # Register the service and enable it at boot. It is NOT started here because there is no jar yet;
+  # the first pipeline deployment starts it.
+  - systemctl daemon-reload
+  - systemctl enable nextops

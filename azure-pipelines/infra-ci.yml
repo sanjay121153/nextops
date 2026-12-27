@@ -1,0 +1,103 @@
+# =====================================================================================
+# PIPELINE : infra-ci.yml   (INFRASTRUCTURE checks for pull requests; never changes Azure)
+#
+# Question it answers on every infra pull request:
+#   "Is this Terraform change formatted, valid, linted, secure, affordable and plannable?"
+#
+# STAGES   Quality (fmt, validate, TFLint, Checkov)
+#          Cost    (Infracost for dev, qa and prod, in parallel)
+#          Plan    (terraform plan against DEV, read-only)
+#
+# HOW IT STARTS: configure it as "Build validation" in the branch policy of release/* and main
+#          with the path filter  /infra/*;/scripts/*   (Azure Repos does not use the "pr:" keyword).
+# =====================================================================================
+name: infra-ci-$(Date:yyyyMMdd)$(Rev:.r)
+
+trigger: none     # never starts on a push; only through the pull request policy
+pr: none
+
+variables:
+  # Variable group with INFRACOST_API_KEY and SSH_PUBLIC_KEY (use the value not-set to skip Infracost)
+  - group: nextops-infra-secrets
+  - name: terraformVersion
+    value: 1.9.8
+
+pool:
+  vmImage: ubuntu-latest      # Microsoft-hosted Linux agent
+
+stages:
+  # ---------------------------------------------------------------- STAGE 1: static checks
+  - stage: Quality
+    displayName: Static checks (fmt, validate, TFLint, Checkov)
+    jobs:
+      - job: static_checks
+        displayName: Run the four static checks
+        steps:
+          - checkout: self                         # get the code
+          - template: templates/tf-quality-steps.yml   # the four checks, written once and shared
+            parameters:
+              terraformVersion: ${{ variables.terraformVersion }}
+
+  # ---------------------------------------------------------------- STAGE 2: cost estimate
+  - stage: Cost
+    displayName: Cost estimate (Infracost)
+    dependsOn: Quality
+    jobs:
+      # Three parallel jobs, one per environment. Each fails if its monthly estimate is above its limit.
+      - job: cost_dev
+        displayName: Cost of DEV
+        steps:
+          - checkout: self
+          - template: templates/infracost-steps.yml
+            parameters: { environment: dev, monthlyLimit: "80" }
+      - job: cost_qa
+        displayName: Cost of QA
+        steps:
+          - checkout: self
+          - template: templates/infracost-steps.yml
+            parameters: { environment: qa, monthlyLimit: "80" }
+      - job: cost_prod
+        displayName: Cost of PROD
+        steps:
+          - checkout: self
+          - template: templates/infracost-steps.yml
+            parameters: { environment: prod, monthlyLimit: "200" }
+
+  # ---------------------------------------------------------------- STAGE 3: read-only plan
+  - stage: Plan
+    displayName: Plan against DEV (read-only)
+    dependsOn: Quality
+    variables:
+      ENVIRONMENT: dev        # read by scripts/tf.sh
+      ACTION: plan
+    jobs:
+      - job: plan_dev
+        displayName: terraform plan (nothing is applied)
+        steps:
+          - checkout: self
+          - template: templates/terraform-install.yml
+            parameters:
+              version: ${{ variables.terraformVersion }}
+          # Connect to the DEV remote state. This proves the code works against the real state file.
+          - task: AzureCLI@2
+            displayName: terraform init
+            inputs:
+              azureSubscription: sc-azure-dev
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: bash "$(Build.SourcesDirectory)/scripts/tf.sh" init
+              addSpnToEnvironment: true
+          # Create the plan so reviewers can see what the change would do
+          - task: AzureCLI@2
+            displayName: terraform plan (nothing is applied)
+            env:
+              TF_VAR_ssh_public_key: $(SSH_PUBLIC_KEY)
+            inputs:
+              azureSubscription: sc-azure-dev
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: bash "$(Build.SourcesDirectory)/scripts/tf.sh" plan
+              addSpnToEnvironment: true
+          # Put the readable plan on the build summary page
+          - bash: echo "##vso[task.addattachment type=Distributedtask.Core.Summary;name=Terraform plan (dev);]$PWD/infra/tfplan.txt"
+            displayName: Attach the plan to the build summary

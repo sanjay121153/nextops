@@ -1,0 +1,89 @@
+# =====================================================================================
+# PIPELINE : infra-cd.yml   (INFRASTRUCTURE deployment, chosen by branch)
+#
+# WHICH ENVIRONMENT IS CHANGED
+#   release/*  -> DEV and QA   (QA waits for approval on Environment infra-qa)
+#   main       -> PROD         (waits for approval on Environment infra-prod)
+#   You can also run it by hand and choose environment and action (parameters below).
+#
+# STAGES   Quality -> Plan_<env> -> (approval) -> Apply_<env>     for each environment that applies
+# RUN THIS PIPELINE BEFORE the app pipeline the first time, because the VMs must exist before the app is deployed.
+# =====================================================================================
+name: infra-cd-$(Date:yyyyMMdd)$(Rev:.r)
+
+# ---- TRIGGER: only infrastructure changes on these branches start it
+trigger:
+  branches:
+    include:
+      - release/*
+      - main
+  paths:
+    include:
+      - infra/*
+      - scripts/tf.sh
+      - azure-pipelines/infra-cd.yml
+      - azure-pipelines/templates/infra-env-stages.yml
+      - azure-pipelines/templates/tf-quality-steps.yml
+pr: none
+
+# ---- PARAMETERS for manual runs
+parameters:
+  - name: environment
+    displayName: Environment (auto = choose from the branch)
+    type: string
+    default: auto
+    values: [auto, dev, qa, prod]
+  - name: action
+    displayName: Terraform action
+    type: string
+    default: apply
+    values: [apply, plan, destroy]       # plan = review only, destroy = remove the environment
+
+variables:
+  - group: nextops-infra-secrets          # SSH_PUBLIC_KEY (and INFRACOST_API_KEY, not used here)
+  - name: terraformVersion
+    value: 1.9.8
+
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  # ---------------------------------------------------------------- STAGE: Quality
+  # Same static checks as the pull request pipeline, so a direct push cannot skip them.
+  - stage: Quality
+    displayName: Static checks
+    jobs:
+      - job: static_checks
+        displayName: fmt, validate, TFLint, Checkov
+        steps:
+          - checkout: self
+          - template: templates/tf-quality-steps.yml
+            parameters:
+              terraformVersion: ${{ variables.terraformVersion }}
+
+  # ---------------------------------------------------------------- DEV
+  # Runs for branch release/* in auto mode, or when you choose environment = dev.
+  - template: templates/infra-env-stages.yml
+    parameters:
+      environment: dev
+      action: ${{ parameters.action }}
+      terraformVersion: ${{ variables.terraformVersion }}
+      runCondition: "or(and(eq('${{ parameters.environment }}','auto'), startsWith(variables['Build.SourceBranch'],'refs/heads/release/')), eq('${{ parameters.environment }}','dev'))"
+
+  # ---------------------------------------------------------------- QA
+  # Runs for branch release/* in auto mode, or when you choose environment = qa. Approval on infra-qa.
+  - template: templates/infra-env-stages.yml
+    parameters:
+      environment: qa
+      action: ${{ parameters.action }}
+      terraformVersion: ${{ variables.terraformVersion }}
+      runCondition: "or(and(eq('${{ parameters.environment }}','auto'), startsWith(variables['Build.SourceBranch'],'refs/heads/release/')), eq('${{ parameters.environment }}','qa'))"
+
+  # ---------------------------------------------------------------- PROD
+  # Production infrastructure can ONLY be changed from main (even for manual runs).
+  - template: templates/infra-env-stages.yml
+    parameters:
+      environment: prod
+      action: ${{ parameters.action }}
+      terraformVersion: ${{ variables.terraformVersion }}
+      runCondition: "and(eq(variables['Build.SourceBranch'],'refs/heads/main'), in('${{ parameters.environment }}','auto','prod'))"

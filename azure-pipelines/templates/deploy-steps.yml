@@ -1,0 +1,41 @@
+# =====================================================================================
+# TEMPLATE: deploy-steps.yml
+# PURPOSE : the commands that run ON the VM during a deployment (via the Environment agent).
+# The build artifact "nextops" (nextops.jar) is downloaded automatically to $(Pipeline.Workspace)/nextops.
+# =====================================================================================
+steps:
+  # STEP: replace the jar, restart the service, check health, and roll back if it is not healthy
+  - bash: |
+      set -euo pipefail
+
+      JAR="$(Pipeline.Workspace)/nextops/nextops.jar"
+      test -f "$JAR" || { echo "Artifact not found: $JAR"; exit 1; }
+      echo "Deploying build $(Build.BuildNumber) to $(hostname)"
+
+      # 1. Keep the current jar so we can roll back if the new version fails its health check
+      sudo mkdir -p /opt/nextops
+      if [ -f /opt/nextops/app.jar ]; then sudo cp /opt/nextops/app.jar /opt/nextops/app.jar.previous; fi
+
+      # 2. Install the new jar and restart the systemd service created by cloud-init
+      sudo install -m 0644 "$JAR" /opt/nextops/app.jar
+      sudo systemctl restart nextops
+
+      # 3. Smoke test: /etc/nextops.env (written by cloud-init) holds SERVER_PORT and HEALTH_PATH.
+      #    Java apps start slowly, so we retry for up to about 2 minutes.
+      source /etc/nextops.env
+      URL="http://localhost:${SERVER_PORT}${HEALTH_PATH}"
+      for i in $(seq 1 30); do
+        if curl --fail --silent "$URL" > /dev/null; then echo "Healthy: $URL"; exit 0; fi
+        echo "Waiting for the application ($i/30)..."; sleep 4
+      done
+
+      # 4. Not healthy: show the log, restore the previous jar and fail the deployment
+      echo "Application did not become healthy. Last log lines:"
+      sudo journalctl -u nextops --no-pager -n 40 || true
+      if [ -f /opt/nextops/app.jar.previous ]; then
+        echo "Rolling back to the previous jar"
+        sudo cp /opt/nextops/app.jar.previous /opt/nextops/app.jar
+        sudo systemctl restart nextops
+      fi
+      exit 1
+    displayName: Install jar, restart service, smoke test (rollback on failure)

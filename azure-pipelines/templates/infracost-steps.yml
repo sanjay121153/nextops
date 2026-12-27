@@ -1,0 +1,44 @@
+# =====================================================================================
+# TEMPLATE: infracost-steps.yml
+# PURPOSE : estimate the monthly cost of the Terraform code for ONE environment (the "tfcost" step)
+#           and fail if the estimate is above a limit.
+# USED BY : infra-ci.yml (one job per environment)
+# NEEDS   : INFRACOST_API_KEY in the variable group nextops-infra-secrets. Without it the steps are skipped.
+# =====================================================================================
+parameters:
+  - name: environment      # dev | qa | prod
+    type: string
+  - name: monthlyLimit     # maximum allowed estimate in USD per month
+    type: string
+
+steps:
+  # STEP: install the Infracost command line tool
+  - bash: |
+      curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+      infracost --version
+    displayName: Install Infracost
+    condition: and(succeeded(), ne(variables['INFRACOST_API_KEY'], ''), ne(variables['INFRACOST_API_KEY'], 'not-set'))
+
+  # STEP: price the code and compare with the limit (logic is in scripts/infracost-gate.sh)
+  - bash: bash scripts/infracost-gate.sh ${{ parameters.environment }} ${{ parameters.monthlyLimit }}
+    displayName: Infracost estimate and cost gate (${{ parameters.environment }})
+    condition: and(succeeded(), ne(variables['INFRACOST_API_KEY'], ''), ne(variables['INFRACOST_API_KEY'], 'not-set'))
+    env:
+      INFRACOST_API_KEY: $(INFRACOST_API_KEY)     # secrets must be mapped explicitly into the script
+      SSH_PUBLIC_KEY: $(SSH_PUBLIC_KEY)
+
+  # STEP: on pull requests, post the estimate as a comment so reviewers see the cost impact.
+  # Only for the dev job (one comment is enough). Needs the Build Service identity to have the
+  # permission "Contribute to pull requests". continueOnError: a failed comment never fails the build.
+  - bash: |
+      infracost comment azure-repos \
+        --repo-url "$(Build.Repository.Uri)" \
+        --pull-request "$(System.PullRequest.PullRequestId)" \
+        --path "infracost-${{ parameters.environment }}.json" \
+        --azure-access-token "$(System.AccessToken)" \
+        --behavior update
+    displayName: Post cost estimate on the pull request
+    condition: and(succeededOrFailed(), eq(variables['Build.Reason'], 'PullRequest'), eq('${{ parameters.environment }}', 'dev'), ne(variables['INFRACOST_API_KEY'], ''), ne(variables['INFRACOST_API_KEY'], 'not-set'))
+    continueOnError: true
+    env:
+      INFRACOST_API_KEY: $(INFRACOST_API_KEY)

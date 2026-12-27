@@ -1,0 +1,79 @@
+# =====================================================================================
+# TEMPLATE: tf-quality-steps.yml
+# PURPOSE : static checks on the Terraform code. They need NO access to Azure, so they are fast and cheap.
+#           1 fmt (style)   2 validate (syntax)   3 TFLint (lint rules)   4 Checkov (security scan)
+# USED BY : infra-ci.yml (pull requests) and infra-cd.yml (merges)
+# =====================================================================================
+parameters:
+  - name: terraformVersion   # Terraform version to install
+    type: string
+  - name: tflintVersion      # TFLint release to install
+    type: string
+    default: v0.53.0
+
+steps:
+  # STEP: install Terraform (see terraform-install.yml)
+  - template: terraform-install.yml
+    parameters:
+      version: ${{ parameters.terraformVersion }}
+
+  # STEP 1: terraform fmt checks that the code is formatted the standard way.
+  # continueOnError makes it a WARNING. Change to false when your team wants to enforce it.
+  # Fix locally with:  terraform fmt -recursive
+  - bash: terraform fmt -check -recursive -diff
+    displayName: "1. terraform fmt (code style)"
+    workingDirectory: infra
+    continueOnError: true
+
+  # STEP 2: terraform validate checks syntax and references (for example a variable that does not exist).
+  # -backend=false means: do not connect to the remote state, we only need the providers.
+  - bash: |
+      terraform init -backend=false -input=false
+      terraform validate
+    displayName: "2. terraform validate (syntax and references)"
+    workingDirectory: infra
+
+  # STEP: install TFLint (linter) from its GitHub release
+  - bash: |
+      set -euo pipefail
+      cd /tmp
+      curl -sSfLO "https://github.com/terraform-linters/tflint/releases/download/${{ parameters.tflintVersion }}/tflint_linux_amd64.zip"
+      unzip -qo tflint_linux_amd64.zip
+      sudo install -m 0755 tflint /usr/local/bin/tflint
+      tflint --version
+    displayName: Install TFLint ${{ parameters.tflintVersion }}
+
+  # STEP 3: TFLint finds problems validate cannot, such as an invalid Azure VM size or unused variables.
+  # --init downloads the plugins listed in infra/.tflint.hcl. The step FAILS if any rule is violated.
+  - bash: |
+      tflint --init
+      tflint --recursive --format compact
+    displayName: "3. TFLint (lint rules, fails on findings)"
+    workingDirectory: infra
+
+  # STEP: same TFLint run, but written as a JUnit file so the results show in the pipeline Tests tab.
+  # "|| true" keeps this step green; the step above already decides pass or fail.
+  - bash: tflint --recursive --format junit > ../tflint-junit.xml || true
+    displayName: TFLint report (JUnit file)
+    workingDirectory: infra
+    condition: succeededOrFailed()
+
+  # STEP 4: Checkov scans for security and compliance problems (open ports, missing encryption, ...).
+  # Settings are in .checkov.yaml. It starts in soft-fail mode (report only) while you learn the findings.
+  - bash: |
+      python3 -m pip install --user "checkov>=3,<4"
+      mkdir -p reports
+      ~/.local/bin/checkov --config-file .checkov.yaml --output cli --output junitxml --output-file-path console,reports
+    displayName: "4. Checkov (security and compliance scan)"
+
+  # STEP: publish the TFLint and Checkov result files to the pipeline Tests tab
+  - task: PublishTestResults@2
+    displayName: Publish lint and scan results
+    condition: succeededOrFailed()
+    inputs:
+      testResultsFormat: JUnit
+      testResultsFiles: |
+        tflint-junit.xml
+        reports/results_junitxml.xml
+      testRunTitle: Terraform static checks
+      failTaskOnFailedTests: false

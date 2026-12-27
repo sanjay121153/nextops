@@ -1,0 +1,257 @@
+# =====================================================================================
+# PIPELINE : nextops-app-pipeline.yml   (APPLICATION build, test, scan and deploy)
+#
+# YOUR BRANCHING MODEL (release-branch flow):
+#   feature/*  --PR-->  release/x.y.z   --PR-->  main
+#
+# WHAT RUNS WHEN
+#   Pull request (feature/* -> release/*, or release/* -> main)
+#        Build_Test_Scan only. Nothing is deployed. Set up as "Build validation" in the branch policy.
+#   Merge / push to release/*
+#        Build_Test_Scan  ->  Deploy_Dev (automatic)  ->  Deploy_QA (the SAME jar, after approval)
+#   Merge / push to main
+#        Build_Test_Scan  ->  Deploy_Prod (approval, rolling, one VM at a time)
+#
+# STAGES
+#   1. Build_Test_Scan : compile, JUnit tests, coverage, SonarQube quality gate, Black Duck scan, package
+#   2. Deploy_Dev      : install the jar on the DEV VM(s)
+#   3. Deploy_QA       : install the same jar on the QA VM(s)
+#   4. Deploy_Prod     : install on PROD VM(s), one at a time
+# =====================================================================================
+
+# Name shown for each run, for example nextops-20261227.1
+name: nextops-$(Date:yyyyMMdd)$(Rev:.r)
+
+# ---- TRIGGER: which branch pushes start this pipeline automatically
+trigger:
+  branches:
+    include:
+      - release/*
+      - main
+  paths:
+    exclude:                 # changes that only touch infrastructure do not start the app pipeline
+      - infra/*
+      - scripts/*
+      - docs/*
+      - azure-pipelines/infra-ci.yml
+      - azure-pipelines/infra-cd.yml
+      - azure-pipelines/templates/infra-*.yml
+      - azure-pipelines/templates/tf-*.yml
+      - azure-pipelines/templates/terraform-install.yml
+      - azure-pipelines/templates/infracost-steps.yml
+
+# Azure Repos does NOT use the "pr:" keyword. Pull request runs are configured with a branch policy:
+# Repos > Branches > ... > Branch policies > Build validation > add this pipeline.
+pr: none
+
+# ---- PARAMETERS: choices shown when you click "Run pipeline" manually
+parameters:
+  - name: runSonar
+    displayName: Run SonarQube analysis and quality gate
+    type: boolean
+    default: true
+  - name: runBlackDuck
+    displayName: Run Black Duck scan
+    type: boolean
+    default: true
+  - name: createRcTag
+    displayName: Create a release-candidate git tag (needs the Create tag permission)
+    type: boolean
+    default: false
+
+# ---- VARIABLES
+variables:
+  # Variable group (Pipelines > Library) with SONAR_HOST_URL, SONAR_TOKEN, BLACKDUCK_URL, BLACKDUCK_API_TOKEN.
+  # Use the value  not-set  for tools you have not configured yet; those steps are then skipped.
+  - group: nextops-app-secrets
+  # Folder that contains pom.xml. "." means the root of the repository. Change it if your code is in a subfolder.
+  - name: appDir
+    value: .
+  - name: appName
+    value: nextops
+  # Where Maven stores downloaded libraries; cached between runs to make builds faster
+  - name: MAVEN_CACHE_FOLDER
+    value: $(Pipeline.Workspace)/.m2/repository
+
+# ---- AGENT: a Microsoft-hosted Linux machine that has Git, JDK 17 and Maven pre-installed
+pool:
+  vmImage: ubuntu-latest
+
+stages:
+  # ===================================================================================
+  # STAGE 1: Build_Test_Scan  (runs for pull requests AND for merges)
+  # ===================================================================================
+  - stage: Build_Test_Scan
+    displayName: Build, test and scan
+    jobs:
+      - job: ci
+        displayName: Compile, unit tests and scans
+        steps:
+          # STEP 1: download the code. fetchDepth 0 = full history, which SonarQube needs
+          # to find which lines are new.
+          - checkout: self
+            fetchDepth: 0
+            displayName: Get the source code
+
+          # STEP 2: cache the Maven repository so the next runs do not download every library again
+          - task: Cache@2
+            displayName: Cache Maven repository
+            inputs:
+              key: 'maven | "$(Agent.OS)" | **/pom.xml'
+              restoreKeys: |
+                maven | "$(Agent.OS)"
+              path: $(MAVEN_CACHE_FOLDER)
+
+          # STEP 3: compile the code and run ALL unit tests (JUnit). "verify" also runs integration
+          # tests and JaCoCo if your pom.xml configures them. A failing test fails the pipeline here.
+          - bash: |
+              set -euo pipefail
+              export JAVA_HOME="$JAVA_HOME_17_X64"        # use JDK 17 (change to _21_ if you build with Java 21)
+              mvn -B -ntp -Dmaven.repo.local="$(MAVEN_CACHE_FOLDER)" clean verify
+            displayName: Build and run unit tests (Maven)
+            workingDirectory: $(appDir)
+
+          # STEP 4: show the JUnit results in the "Tests" tab of the run (even if the tests failed)
+          - task: PublishTestResults@2
+            displayName: Publish JUnit test results
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '**/target/surefire-reports/TEST-*.xml'
+              searchFolder: $(appDir)
+              mergeTestResults: true
+
+          # STEP 5: show the code coverage if JaCoCo produced a report. If your pom has no JaCoCo plugin,
+          # this step only prints a warning.
+          - task: PublishCodeCoverageResults@2
+            displayName: Publish code coverage (JaCoCo)
+            condition: succeededOrFailed()
+            continueOnError: true
+            inputs:
+              summaryFileLocation: '$(appDir)/target/site/jacoco/jacoco.xml'
+
+          # STEP 6: SonarQube static analysis (bugs, vulnerabilities, code smells, coverage on new code).
+          # sonar.qualitygate.wait=true makes Maven wait for the gate result and FAIL when the gate is red.
+          # Skipped when SONAR_TOKEN is not-set or the parameter is switched off.
+          # Once configured, remove the "ne(...)" parts of the condition so a missing token fails loudly.
+          - bash: |
+              set -euo pipefail
+              export JAVA_HOME="$JAVA_HOME_17_X64"
+              mvn -B -ntp -Dmaven.repo.local="$(MAVEN_CACHE_FOLDER)" \
+                org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+                -Dsonar.host.url="$SONAR_HOST_URL" \
+                -Dsonar.token="$SONAR_TOKEN" \
+                -Dsonar.projectKey="$(appName)" \
+                -Dsonar.projectName="$(appName)" \
+                -Dsonar.coverage.jacoco.xmlReportPaths=target/site/jacoco/jacoco.xml \
+                -Dsonar.qualitygate.wait=true \
+                -Dsonar.qualitygate.timeout=300
+            displayName: SonarQube analysis and quality gate
+            workingDirectory: $(appDir)
+            condition: and(succeeded(), eq('${{ parameters.runSonar }}', 'true'), ne(variables['SONAR_TOKEN'], ''), ne(variables['SONAR_TOKEN'], 'not-set'))
+            env:
+              SONAR_HOST_URL: $(SONAR_HOST_URL)       # secrets are not visible to scripts unless mapped here
+              SONAR_TOKEN: $(SONAR_TOKEN)
+
+          # STEP 7: Black Duck scan of the open-source libraries (known vulnerabilities and licence risk).
+          # It uses Synopsys Detect, a script downloaded from Black Duck.
+          #   Pull request -> RAPID mode: quick check, nothing is stored on the Black Duck server
+          #   Merge        -> INTELLIGENT mode: full scan, results stored under project nextops / version
+          # The step fails when a BLOCKER or CRITICAL vulnerability is found. Skipped when not configured.
+          - bash: |
+              set -euo pipefail
+              export JAVA_HOME="$JAVA_HOME_17_X64"
+              MODE=INTELLIGENT
+              if [ "$(Build.Reason)" = "PullRequest" ]; then MODE=RAPID; fi
+              echo "Black Duck scan mode: $MODE"
+              bash <(curl -s -L https://detect.blackduck.com/detect10.sh) \
+                --blackduck.url="$BLACKDUCK_URL" \
+                --blackduck.api.token="$BLACKDUCK_API_TOKEN" \
+                --detect.project.name="$(appName)" \
+                --detect.project.version.name="$(Build.SourceBranchName)" \
+                --detect.source.path=. \
+                --detect.tools=DETECTOR,SIGNATURE_SCAN \
+                --detect.blackduck.scan.mode="$MODE" \
+                --detect.policy.check.fail.on.severities=BLOCKER,CRITICAL
+            displayName: Black Duck dependency and licence scan
+            workingDirectory: $(appDir)
+            condition: and(succeeded(), eq('${{ parameters.runBlackDuck }}', 'true'), ne(variables['BLACKDUCK_API_TOKEN'], ''), ne(variables['BLACKDUCK_API_TOKEN'], 'not-set'))
+            env:
+              BLACKDUCK_URL: $(BLACKDUCK_URL)
+              BLACKDUCK_API_TOKEN: $(BLACKDUCK_API_TOKEN)
+
+          # STEP 8: pick the runnable jar produced by Maven and copy it to the staging folder as nextops.jar.
+          # Not done for pull requests, because nothing is deployed from them.
+          - bash: |
+              set -euo pipefail
+              JAR=$(find target -maxdepth 1 -name '*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' ! -name 'original-*.jar' | head -n 1)
+              test -n "$JAR" || { echo "No jar found in target/. If you build a WAR, adjust this step."; exit 1; }
+              echo "Packaging $JAR"
+              mkdir -p "$(Build.ArtifactStagingDirectory)"
+              cp "$JAR" "$(Build.ArtifactStagingDirectory)/nextops.jar"
+            displayName: Package the jar
+            workingDirectory: $(appDir)
+            condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+          # STEP 9 (optional): tag the commit as a release candidate, for example v1.0.0-rc.123.
+          # Only on release/* merges and only when the parameter createRcTag is true.
+          # Needs: Project Settings > Repositories > Security > "Project Collection Build Service" > Contribute + Create tag.
+          - bash: |
+              set -euo pipefail
+              TAG="v$(Build.SourceBranchName)-rc.$(Build.BuildId)"
+              git config user.email "pipeline@nextops.local"
+              git config user.name "Azure Pipelines"
+              git tag -a "$TAG" -m "Release candidate built by run $(Build.BuildNumber)"
+              git -c http.extraheader="AUTHORIZATION: bearer $(System.AccessToken)" push origin "$TAG"
+              echo "Created tag $TAG"
+            displayName: Tag the release candidate (optional)
+            condition: and(succeeded(), eq('${{ parameters.createRcTag }}', 'true'), ne(variables['Build.Reason'], 'PullRequest'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+
+          # STEP 10: store the jar as a pipeline artifact. The deployment stages download THIS file, so
+          # DEV, QA and PROD all receive the exact build that passed the tests and scans ("build once, deploy many").
+          - publish: $(Build.ArtifactStagingDirectory)/nextops.jar
+            artifact: nextops
+            displayName: Publish the jar as a pipeline artifact
+            condition: and(succeeded(), ne(variables['Build.Reason'], 'PullRequest'))
+
+  # ===================================================================================
+  # STAGE 2: Deploy_Dev  (release/* only, automatic)
+  # ===================================================================================
+  - stage: Deploy_Dev
+    displayName: Deploy to DEV
+    dependsOn: Build_Test_Scan
+    condition: and(succeeded(), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+    jobs:
+      # One deployment job (see templates/deploy-vm.yml). Environment "dev" normally has no approval.
+      - template: templates/deploy-vm.yml
+        parameters:
+          environment: dev
+
+  # ===================================================================================
+  # STAGE 3: Deploy_QA  (release/*, after DEV succeeded; approval is configured on Environment "qa")
+  # ===================================================================================
+  - stage: Deploy_QA
+    displayName: Deploy to QA
+    dependsOn:
+      - Build_Test_Scan
+      - Deploy_Dev
+    condition: and(succeeded('Build_Test_Scan'), succeeded('Deploy_Dev'), startsWith(variables['Build.SourceBranch'], 'refs/heads/release/'))
+    jobs:
+      # Same jar as DEV. The QA team approves the deployment on Environment "qa" when they are ready.
+      - template: templates/deploy-vm.yml
+        parameters:
+          environment: qa
+
+  # ===================================================================================
+  # STAGE 4: Deploy_Prod  (main only; approvals on Environment "prod"; rolling)
+  # ===================================================================================
+  - stage: Deploy_Prod
+    displayName: Deploy to PROD
+    dependsOn: Build_Test_Scan
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      # rolling: true = one VM at a time, so users are never without a running instance
+      - template: templates/deploy-vm.yml
+        parameters:
+          environment: prod
+          rolling: true
